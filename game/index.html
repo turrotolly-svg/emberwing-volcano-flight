@@ -1,0 +1,1091 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberwing — Volcano Flight</title>
+<style>
+  html,body{margin:0;padding:0;background:#160b12;height:100%;overflow:hidden;
+    font-family:"Segoe UI",system-ui,-apple-system,Roboto,Helvetica,Arial,sans-serif;color:#ffe9d2}
+  #stage{position:relative;width:100vw;height:100vh}
+  canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+  #hud{pointer-events:none}
+  #fallback{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+    text-align:center;padding:24px;font-size:18px;line-height:1.6}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="gl" width="1280" height="720"></canvas>
+  <canvas id="hud" width="1280" height="720"></canvas>
+  <div id="fallback">Emberwing needs WebGL. Please open this page in a desktop browser with WebGL enabled.</div>
+</div>
+
+<script id="emberwing-logic">
+"use strict";
+/* Emberwing pure flight logic: no DOM, no rendering. Shared by the game and logic-test.mjs. */
+var EWLogic = (function () {
+  var TAU = Math.PI * 2;
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function wrapAngle(a) { while (a > Math.PI) a -= TAU; while (a < -Math.PI) a += TAU; return a; }
+  function dist3(a, b) { var dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z; return Math.sqrt(dx * dx + dy * dy + dz * dz); }
+  /* Deterministic seeded RNG so courses and tests are reproducible. */
+  function makeRng(seed) {
+    var s = (seed >>> 0) || 1;
+    return function () { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  }
+  /* Volcano island chain: [x, z, peakHeight, radius]. */
+  var VOLCANOES = [
+    { x: -520, z: -760, h: 330, r: 470 }, { x: 260, z: -420, h: 250, r: 380 },
+    { x: -180, z: 60, h: 390, r: 520 }, { x: 640, z: 240, h: 290, r: 420 },
+    { x: -760, z: 520, h: 230, r: 360 }, { x: 120, z: 780, h: 340, r: 480 },
+    { x: 900, z: -900, h: 210, r: 340 }, { x: -980, z: -180, h: 190, r: 320 }
+  ];
+  function terrainHeight(x, z) {
+    var h = -14;
+    for (var i = 0; i < VOLCANOES.length; i++) {
+      var v = VOLCANOES[i], dx = x - v.x, dz = z - v.z;
+      var d = Math.sqrt(dx * dx + dz * dz) / v.r;
+      if (d < 1.6) {
+        var cone = v.h * Math.pow(Math.max(0, 1 - d), 1.35);
+        var crater = v.h * 0.16 * Math.exp(-Math.pow(d / 0.13, 2));
+        var ridge = 14 * Math.sin(Math.atan2(dz, dx) * 7 + v.x * 0.01) * Math.max(0, 1 - d);
+        h = Math.max(h, cone - crater + ridge - 10);
+      }
+    }
+    return h;
+  }
+  function forwardVector(yaw, pitch) {
+    return { x: Math.sin(yaw) * Math.cos(pitch), y: Math.sin(pitch), z: -Math.cos(yaw) * Math.cos(pitch) };
+  }
+  var SEGMENTS = [
+    { name: "Ashen Coast", rings: 6, embers: 10, rocks: 7, ashColumns: 3, timeLimit: 150, wind: 2.2, ringRadius: 34 },
+    { name: "Caldera Run", rings: 8, embers: 12, rocks: 12, ashColumns: 5, timeLimit: 165, wind: 4.2, ringRadius: 29 },
+    { name: "Heart of the Mountain", rings: 10, embers: 14, rocks: 18, ashColumns: 7, timeLimit: 180, wind: 6.4, ringRadius: 25 }
+  ];
+  /* Build one segment course: a winding chain of rings over the islands. */
+  function buildCourse(segmentIndex) {
+    var cfg = SEGMENTS[segmentIndex], rng = makeRng(20261220 + segmentIndex * 977);
+    var rings = [], x = -880, z = 980, heading = -0.5 - segmentIndex * 0.25;
+    for (var i = 0; i < cfg.rings; i++) {
+      heading += (rng() - 0.5) * 0.95;
+      var step = 330 + rng() * 130;
+      x = clamp(x + Math.sin(heading) * step, -1020, 1020);
+      z = clamp(z - Math.cos(heading) * step, -1020, 1020);
+      var ground = terrainHeight(x, z);
+      var y = clamp(Math.max(ground, 0) + 120 + rng() * 150, 130, 560);
+      rings.push({ x: x, y: y, z: z, r: cfg.ringRadius, yaw: heading, passed: false });
+    }
+    var embers = [];
+    for (var e = 0; e < cfg.embers; e++) {
+      var a = rings[e % rings.length], b = rings[(e + 1) % rings.length], t = rng();
+      embers.push({ x: lerp(a.x, b.x, t) + (rng() - 0.5) * 90,
+        y: lerp(a.y, b.y, t) + (rng() - 0.5) * 70,
+        z: lerp(a.z, b.z, t) + (rng() - 0.5) * 90, taken: false });
+    }
+    var rocks = [], ash = [], thermals = [];
+    for (var r = 0; r < cfg.rocks; r++) {
+      var rx = (rng() - 0.5) * 1900, rz = (rng() - 0.5) * 1900;
+      rocks.push({ x: rx, y: clamp(Math.max(terrainHeight(rx, rz), 0) + 90 + rng() * 260, 90, 560),
+        z: rz, r: 15 + rng() * 17, spin: rng() * TAU });
+    }
+    for (var c = 0; c < cfg.ashColumns; c++) {
+      var v = VOLCANOES[(c + segmentIndex * 2) % VOLCANOES.length];
+      ash.push({ x: v.x + (rng() - 0.5) * 160, z: v.z + (rng() - 0.5) * 160, r: 42 + rng() * 26, top: v.h + 300 });
+    }
+    for (var k = 0; k < VOLCANOES.length; k++) {
+      var vv = VOLCANOES[k];
+      thermals.push({ x: vv.x, z: vv.z, r: 120, strength: 26 + (k % 3) * 7 });
+    }
+    return { cfg: cfg, rings: rings, embers: embers, rocks: rocks, ash: ash, thermals: thermals,
+      start: { x: -980, y: 330, z: 1080, yaw: 0.45 } };
+  }
+  function createFlightState(segmentIndex, carry) {
+    var course = buildCourse(segmentIndex);
+    return {
+      segment: segmentIndex, course: course, phase: "flying",
+      pos: { x: course.start.x, y: course.start.y, z: course.start.z },
+      prevPos: { x: course.start.x, y: course.start.y, z: course.start.z },
+      yaw: course.start.yaw, pitch: 0, roll: 0, speed: 62,
+      hull: carry && carry.hull != null ? carry.hull : 100,
+      heat: 18, score: carry && carry.score ? carry.score : 0,
+      embersCollected: carry && carry.embersCollected ? carry.embersCollected : 0,
+      ringsPassed: 0, timeLeft: course.cfg.timeLimit, elapsed: 0,
+      invulnerable: 0, inThermal: false, inAsh: false, lastEvent: ""
+    };
+  }
+  /* Did the segment prev->pos cross the ring disc? Returns {hit, perfect, offset} or null. */
+  function ringCrossing(prev, pos, ring) {
+    var n = forwardVector(ring.yaw, 0);
+    var dPrev = (prev.x - ring.x) * n.x + (prev.z - ring.z) * n.z;
+    var dPos = (pos.x - ring.x) * n.x + (pos.z - ring.z) * n.z;
+    if ((dPrev < 0 && dPos < 0) || (dPrev > 0 && dPos > 0)) return null;
+    var t = Math.abs(dPrev) / (Math.abs(dPrev) + Math.abs(dPos) + 1e-9);
+    var cx = lerp(prev.x, pos.x, t), cy = lerp(prev.y, pos.y, t), cz = lerp(prev.z, pos.z, t);
+    var offset = Math.sqrt(Math.pow(cx - ring.x, 2) + Math.pow(cy - ring.y, 2) + Math.pow(cz - ring.z, 2));
+    if (offset > ring.r) return { hit: false, perfect: false, offset: offset };
+    return { hit: true, perfect: offset <= ring.r * 0.34, offset: offset };
+  }
+  function scoreForRing(perfect, segmentIndex) { return (perfect ? 350 : 200) + segmentIndex * 50; }
+  function thermalLiftAt(course, pos) {
+    var lift = 0;
+    for (var i = 0; i < course.thermals.length; i++) {
+      var th = course.thermals[i], dx = pos.x - th.x, dz = pos.z - th.z;
+      var d = Math.sqrt(dx * dx + dz * dz);
+      if (d < th.r && pos.y < 640) lift = Math.max(lift, th.strength * (1 - d / th.r));
+    }
+    return lift;
+  }
+  function ashAt(course, pos) {
+    for (var i = 0; i < course.ash.length; i++) {
+      var a = course.ash[i], dx = pos.x - a.x, dz = pos.z - a.z;
+      if (Math.sqrt(dx * dx + dz * dz) < a.r && pos.y < a.top) return true;
+    }
+    return false;
+  }
+  function windShear(segmentIndex, elapsed, altitude) {
+    var w = SEGMENTS[segmentIndex].wind;
+    return { x: Math.sin(elapsed * 0.37 + altitude * 0.004) * w,
+             z: Math.cos(elapsed * 0.29 + altitude * 0.003) * w * 0.7 };
+  }
+  function applyCollision(state, damage, label) {
+    if (state.invulnerable > 0 || state.phase !== "flying") return false;
+    state.hull = clamp(state.hull - damage, 0, 100);
+    state.invulnerable = 1.4; state.lastEvent = label || "collision";
+    if (state.hull <= 0) state.phase = "defeat";
+    return true;
+  }
+  function collectEmber(state, ember) {
+    if (ember.taken) return 0;
+    ember.taken = true; state.embersCollected++;
+    state.score += 75; state.heat = clamp(state.heat - 6, 0, 100);
+    state.hull = clamp(state.hull + 2, 0, 100);
+    return 75;
+  }
+  function segmentComplete(state) { return state.ringsPassed >= state.course.rings.length; }
+  function segmentBonus(state) {
+    return Math.round(state.timeLeft) * 4 + Math.round(state.hull) * 3;
+  }
+  /* Advance after a cleared segment; returns "next", "victory", or null if not complete. */
+  function advanceSegment(state) {
+    if (!segmentComplete(state)) return null;
+    state.score += segmentBonus(state);
+    if (state.segment >= SEGMENTS.length - 1) { state.phase = "victory"; return "victory"; }
+    var next = createFlightState(state.segment + 1,
+      { hull: clamp(state.hull + 25, 0, 100), score: state.score, embersCollected: state.embersCollected });
+    var keepPhase = state.phase;
+    for (var k in next) state[k] = next[k];
+    state.phase = keepPhase === "victory" ? "victory" : "flying";
+    return "next";
+  }
+  function nextRing(state) {
+    for (var i = 0; i < state.course.rings.length; i++)
+      if (!state.course.rings[i].passed) return state.course.rings[i];
+    return null;
+  }
+  /* One physics step. input: {pitch:-1..1, roll:-1..1, boost:bool, brake:bool}. */
+  function stepFlight(state, input, dt) {
+    if (state.phase !== "flying") return state;
+    dt = clamp(dt, 0, 0.05);
+    state.prevPos = { x: state.pos.x, y: state.pos.y, z: state.pos.z };
+    state.elapsed += dt; state.timeLeft -= dt;
+    if (state.invulnerable > 0) state.invulnerable -= dt;
+    var targetRoll = clamp(input.roll || 0, -1, 1) * 0.95;
+    state.roll = lerp(state.roll, targetRoll, clamp(dt * 5, 0, 1));
+    state.yaw = wrapAngle(state.yaw + Math.sin(state.roll) * 0.85 * dt * (62 / Math.max(30, state.speed)));
+    state.pitch = clamp(state.pitch + clamp(input.pitch || 0, -1, 1) * 0.9 * dt, -0.85, 0.75);
+    if (!input.pitch) state.pitch = lerp(state.pitch, 0, clamp(dt * 0.7, 0, 1));
+    var targetSpeed = input.boost ? 118 : (input.brake ? 34 : 64);
+    targetSpeed += -Math.sin(state.pitch) * 46;
+    state.speed = lerp(state.speed, clamp(targetSpeed, 26, 140), clamp(dt * (input.boost ? 1.6 : 0.9), 0, 1));
+    var f = forwardVector(state.yaw, state.pitch);
+    var lift = thermalLiftAt(state.course, state.pos);
+    state.inThermal = lift > 3;
+    var shear = windShear(state.segment, state.elapsed, state.pos.y);
+    var sink = state.speed < 40 ? 9 : 3.2;
+    state.pos.x += (f.x * state.speed + shear.x) * dt;
+    state.pos.z += (f.z * state.speed + shear.z) * dt;
+    state.pos.y += (f.y * state.speed + lift - sink) * dt;
+    state.pos.x = clamp(state.pos.x, -1250, 1250);
+    state.pos.z = clamp(state.pos.z, -1250, 1250);
+    state.pos.y = clamp(state.pos.y, 12, 700);
+    /* Heat: rises in ash and low over lava, cools in clean fast air. */
+    state.inAsh = ashAt(state.course, state.pos);
+    var ground = terrainHeight(state.pos.x, state.pos.z);
+    var heatRate = state.inAsh ? 15 : (state.pos.y - ground < 70 && ground > 120 ? 7 : -9);
+    if (input.boost) heatRate += 3.5;
+    state.heat = clamp(state.heat + heatRate * dt, 0, 100);
+    if (state.heat >= 100) { applyCollision(state, 6, "overheat"); state.heat = 82; }
+    if (state.inAsh && state.invulnerable <= 0) applyCollision(state, 4, "ash");
+    /* Ring pass / miss on the next ring only, keeping the course ordered. */
+    var ring = nextRing(state);
+    if (ring) {
+      var cross = ringCrossing(state.prevPos, state.pos, ring);
+      if (cross && cross.hit) {
+        ring.passed = true; state.ringsPassed++;
+        state.score += scoreForRing(cross.perfect, state.segment);
+        state.lastEvent = cross.perfect ? "perfect-ring" : "ring";
+      } else if (cross && !cross.hit && cross.offset < ring.r * 2.4) {
+        state.lastEvent = "ring-missed";
+      }
+    }
+    for (var i = 0; i < state.course.embers.length; i++) {
+      var em = state.course.embers[i];
+      if (!em.taken && dist3(state.pos, em) < 26) { collectEmber(state, em); state.lastEvent = "ember"; }
+    }
+    for (var r = 0; r < state.course.rocks.length; r++) {
+      var rock = state.course.rocks[r];
+      if (dist3(state.pos, rock) < rock.r + 7) {
+        if (applyCollision(state, 14, "rock")) {
+          state.pos.y += 18; state.speed = Math.max(38, state.speed * 0.55);
+        }
+      }
+    }
+    if (state.pos.y <= Math.max(ground, 0) + 9) {
+      if (applyCollision(state, 18, "terrain")) { state.pos.y = Math.max(ground, 0) + 42; state.pitch = Math.max(state.pitch, 0.18); }
+      else state.pos.y = Math.max(ground, 0) + 12;
+    }
+    if (state.timeLeft <= 0 && !segmentComplete(state)) { state.phase = "defeat"; state.lastEvent = "timeout"; }
+    if (state.hull <= 0) state.phase = "defeat";
+    return state;
+  }
+  function headingDegrees(yaw) { var d = (yaw * 180 / Math.PI) % 360; return (d + 360) % 360; }
+  return {
+    clamp: clamp, lerp: lerp, wrapAngle: wrapAngle, dist3: dist3, makeRng: makeRng,
+    VOLCANOES: VOLCANOES, SEGMENTS: SEGMENTS, terrainHeight: terrainHeight,
+    forwardVector: forwardVector, buildCourse: buildCourse, createFlightState: createFlightState,
+    ringCrossing: ringCrossing, scoreForRing: scoreForRing, thermalLiftAt: thermalLiftAt,
+    ashAt: ashAt, windShear: windShear, applyCollision: applyCollision, collectEmber: collectEmber,
+    segmentComplete: segmentComplete, segmentBonus: segmentBonus, advanceSegment: advanceSegment,
+    nextRing: nextRing, stepFlight: stepFlight, headingDegrees: headingDegrees
+  };
+})();
+if (typeof module !== "undefined" && module.exports) module.exports = EWLogic;
+</script>
+<script>
+"use strict";
+/* Emberwing renderer + game shell. Native WebGL, zero network, single file. */
+var L = EWLogic;
+var glCanvas = document.getElementById("gl");
+var hudCanvas = document.getElementById("hud");
+var hud = hudCanvas.getContext("2d");
+var gl = glCanvas.getContext("webgl", { antialias: true }) || glCanvas.getContext("experimental-webgl");
+if (!gl) document.getElementById("fallback").style.display = "flex";
+
+/* ---------- small vector / matrix helpers ---------- */
+function vSub(a,b){return [a[0]-b[0],a[1]-b[1],a[2]-b[2]];}
+function vCross(a,b){return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}
+function vNorm(a){var l=Math.hypot(a[0],a[1],a[2])||1;return [a[0]/l,a[1]/l,a[2]/l];}
+function matIdentity(){return [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];}
+function matMultiply(a,b){var o=new Array(16);for(var c=0;c<4;c++)for(var r=0;r<4;r++){
+  o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];}return o;}
+function matPerspective(fov,aspect,near,far){var f=1/Math.tan(fov/2),o=new Array(16).fill(0);
+  o[0]=f/aspect;o[5]=f;o[10]=(far+near)/(near-far);o[11]=-1;o[14]=2*far*near/(near-far);return o;}
+function matLookAt(eye,center,up){var z=vNorm(vSub(eye,center)),x=vNorm(vCross(up,z)),y=vCross(z,x);
+  return [x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+    -(x[0]*eye[0]+x[1]*eye[1]+x[2]*eye[2]),-(y[0]*eye[0]+y[1]*eye[1]+y[2]*eye[2]),
+    -(z[0]*eye[0]+z[1]*eye[1]+z[2]*eye[2]),1];}
+function matTranslate(x,y,z){var m=matIdentity();m[12]=x;m[13]=y;m[14]=z;return m;}
+function matScale(x,y,z){var m=matIdentity();m[0]=x;m[5]=y;m[10]=z;return m;}
+function matRotX(a){var c=Math.cos(a),s=Math.sin(a);return [1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1];}
+function matRotY(a){var c=Math.cos(a),s=Math.sin(a);return [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1];}
+function matRotZ(a){var c=Math.cos(a),s=Math.sin(a);return [c,s,0,0, -s,c,0,0, 0,0,1,0, 0,0,0,1];}
+function composeModel(pos,yaw,pitch,roll,scale){
+  var m=matTranslate(pos[0],pos[1],pos[2]);
+  m=matMultiply(m,matRotY(yaw||0));m=matMultiply(m,matRotX(pitch||0));m=matMultiply(m,matRotZ(roll||0));
+  if(scale)m=matMultiply(m,matScale(scale[0],scale[1],scale[2]));
+  return m;
+}
+
+/* ---------- WebGL program ---------- */
+var VERT_SRC = [
+  "attribute vec3 aPos; attribute vec3 aNorm; attribute vec3 aColor;",
+  "uniform mat4 uMVP; uniform mat4 uModel; uniform vec3 uCam;",
+  "varying vec3 vColor; varying vec3 vNorm; varying float vDist; varying vec3 vWorld;",
+  "void main(){ vec4 w = uModel * vec4(aPos,1.0); vWorld = w.xyz;",
+  "  vNorm = normalize(mat3(uModel) * aNorm); vColor = aColor;",
+  "  vDist = length(uCam - w.xyz); gl_Position = uMVP * vec4(aPos,1.0); }"
+].join("\n");
+var FRAG_SRC = [
+  "precision mediump float;",
+  "uniform vec3 uSun; uniform vec3 uFogColor; uniform float uFogDensity;",
+  "uniform float uEmissive; uniform float uAlpha; uniform float uTime;",
+  "varying vec3 vColor; varying vec3 vNorm; varying float vDist; varying vec3 vWorld;",
+  "void main(){ vec3 n = normalize(vNorm);",
+  "  float diff = max(dot(n,uSun),0.0);",
+  "  float hemi = 0.5 + 0.5*n.y;",
+  "  vec3 col = vColor * (0.34 + 0.30*hemi + 0.72*diff);",
+  "  col += vColor * uEmissive;",
+  "  float sparkle = step(0.997, sin(vWorld.x*12.9898+vWorld.z*78.233+uTime*2.0)*43758.5453-floor(sin(vWorld.x*12.9898+vWorld.z*78.233+uTime*2.0)*43758.5453));",
+  "  col += vec3(1.0,0.75,0.45)*sparkle*uEmissive*0.35;",
+  "  float fog = 1.0 - exp(-uFogDensity*uFogDensity*vDist*vDist);",
+  "  col = mix(col,uFogColor,clamp(fog,0.0,1.0));",
+  "  gl_FragColor = vec4(col,uAlpha); }"
+].join("\n");
+function compileShader(type,src){var s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);return s;}
+var program=null, loc={};
+if(gl){
+  program=gl.createProgram();
+  gl.attachShader(program,compileShader(gl.VERTEX_SHADER,VERT_SRC));
+  gl.attachShader(program,compileShader(gl.FRAGMENT_SHADER,FRAG_SRC));
+  gl.linkProgram(program);gl.useProgram(program);
+  ["aPos","aNorm","aColor"].forEach(function(n){loc[n]=gl.getAttribLocation(program,n);});
+  ["uMVP","uModel","uCam","uSun","uFogColor","uFogDensity","uEmissive","uAlpha","uTime"]
+    .forEach(function(n){loc[n]=gl.getUniformLocation(program,n);});
+}
+
+/* ---------- geometry builders (positions + normals + vertex colours) ---------- */
+function MeshBuilder(){this.pos=[];this.norm=[];this.col=[];}
+MeshBuilder.prototype.tri=function(a,b,c,color){
+  var n=vNorm(vCross(vSub(b,a),vSub(c,a)));
+  var pts=[a,b,c];
+  for(var i=0;i<3;i++){this.pos.push(pts[i][0],pts[i][1],pts[i][2]);
+    this.norm.push(n[0],n[1],n[2]);this.col.push(color[0],color[1],color[2]);}
+};
+MeshBuilder.prototype.quad=function(a,b,c,d,color){this.tri(a,b,c,color);this.tri(a,c,d,color);};
+MeshBuilder.prototype.box=function(cx,cy,cz,sx,sy,sz,color){
+  var x0=cx-sx/2,x1=cx+sx/2,y0=cy-sy/2,y1=cy+sy/2,z0=cz-sz/2,z1=cz+sz/2;
+  this.quad([x0,y1,z0],[x1,y1,z0],[x1,y1,z1],[x0,y1,z1],color);
+  this.quad([x0,y0,z1],[x1,y0,z1],[x1,y0,z0],[x0,y0,z0],color);
+  this.quad([x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],color);
+  this.quad([x1,y0,z1],[x0,y0,z1],[x0,y1,z1],[x1,y1,z1],color);
+  this.quad([x1,y0,z0],[x1,y0,z1],[x1,y1,z1],[x1,y1,z0],color);
+  this.quad([x0,y0,z1],[x0,y0,z0],[x0,y1,z0],[x0,y1,z1],color);
+};
+MeshBuilder.prototype.cone=function(cx,cy,cz,r,h,seg,color,tipColor){
+  for(var i=0;i<seg;i++){var a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2;
+    this.tri([cx+Math.cos(a0)*r,cy,cz+Math.sin(a0)*r],
+             [cx+Math.cos(a1)*r,cy,cz+Math.sin(a1)*r],
+             [cx,cy+h,cz], i%2?color:(tipColor||color));}
+};
+MeshBuilder.prototype.sphere=function(cx,cy,cz,r,color,seg,flat){
+  seg=seg||12;var rings=8;
+  for(var j=0;j<rings;j++){var p0=j/rings*Math.PI,p1=(j+1)/rings*Math.PI;
+    for(var i=0;i<seg;i++){var t0=i/seg*Math.PI*2,t1=(i+1)/seg*Math.PI*2;
+      function P(p,t){return [cx+r*Math.sin(p)*Math.cos(t),cy+r*Math.cos(p)*(flat||1),cz+r*Math.sin(p)*Math.sin(t)];}
+      this.quad(P(p0,t0),P(p0,t1),P(p1,t1),P(p1,t0),color);}}
+};
+MeshBuilder.prototype.cylinder=function(cx,cy,cz,r,h,seg,color){
+  for(var i=0;i<seg;i++){var a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2;
+    this.quad([cx+Math.cos(a0)*r,cy,cz+Math.sin(a0)*r],[cx+Math.cos(a1)*r,cy,cz+Math.sin(a1)*r],
+              [cx+Math.cos(a1)*r,cy+h,cz+Math.sin(a1)*r],[cx+Math.cos(a0)*r,cy+h,cz+Math.sin(a0)*r],color);}
+};
+MeshBuilder.prototype.torus=function(R,tube,color,seg,tubeSeg){
+  seg=seg||40;tubeSeg=tubeSeg||10;
+  for(var i=0;i<seg;i++){var a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2;
+    for(var j=0;j<tubeSeg;j++){var b0=j/tubeSeg*Math.PI*2,b1=(j+1)/tubeSeg*Math.PI*2;
+      function P(a,b){var rr=R+tube*Math.cos(b);return [rr*Math.cos(a),rr*Math.sin(a),tube*Math.sin(b)];}
+      this.quad(P(a0,b0),P(a1,b0),P(a1,b1),P(a0,b1),color);}}
+};
+MeshBuilder.prototype.disc=function(cx,cy,cz,r,seg,color){
+  for(var i=0;i<seg;i++){var a0=i/seg*Math.PI*2,a1=(i+1)/seg*Math.PI*2;
+    this.tri([cx,cy,cz],[cx+Math.cos(a0)*r,cy,cz+Math.sin(a0)*r],[cx+Math.cos(a1)*r,cy,cz+Math.sin(a1)*r],color);}
+};
+function uploadMesh(builder){
+  function buf(data){var b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);return b;}
+  return {pos:buf(builder.pos),norm:buf(builder.norm),col:buf(builder.col),count:builder.pos.length/3};
+}
+function drawMesh(mesh,model,viewProj,cam,opts){
+  opts=opts||{};
+  gl.uniformMatrix4fv(loc.uModel,false,model);
+  gl.uniformMatrix4fv(loc.uMVP,false,matMultiply(viewProj,model));
+  gl.uniform3fv(loc.uCam,cam);
+  gl.uniform1f(loc.uEmissive,opts.emissive||0);
+  gl.uniform1f(loc.uAlpha,opts.alpha==null?1:opts.alpha);
+  gl.uniform1f(loc.uFogDensity,opts.fog==null?0.00031:opts.fog);
+  var pairs=[[loc.aPos,mesh.pos],[loc.aNorm,mesh.norm],[loc.aColor,mesh.col]];
+  for(var i=0;i<pairs.length;i++){gl.enableVertexAttribArray(pairs[i][0]);
+    gl.bindBuffer(gl.ARRAY_BUFFER,pairs[i][1]);gl.vertexAttribPointer(pairs[i][0],3,gl.FLOAT,false,0,0);}
+  gl.drawArrays(gl.TRIANGLES,0,mesh.count);
+}
+
+/* ---------- world meshes: sky, ocean, volcano islands, lava, clouds ---------- */
+function terrainColor(h, slope, x, z) {
+  var n = 0.5 + 0.5 * Math.sin(x * 0.021 + z * 0.017);
+  if (h < 3) return [0.76, 0.62, 0.40];                       /* wet sand */
+  if (h < 46) return [0.16 + 0.05 * n, 0.38, 0.20];           /* green foothills */
+  if (h < 130) return [0.30 + 0.08 * n, 0.26, 0.20];          /* scrub + basalt */
+  if (h < 230) return [0.36, 0.30, 0.28];                     /* ash grey */
+  if (slope > 0.55) return [0.20, 0.14, 0.13];                /* steep rock */
+  return [0.48, 0.36, 0.30];                                  /* high ash */
+}
+function buildTerrainMesh() {
+  var b = new MeshBuilder(), N = 110, SIZE = 2700, step = SIZE / N;
+  function H(i, j) { return L.terrainHeight(-SIZE / 2 + i * step, -SIZE / 2 + j * step); }
+  for (var j = 0; j < N; j++) for (var i = 0; i < N; i++) {
+    var x0 = -SIZE / 2 + i * step, z0 = -SIZE / 2 + j * step;
+    var h00 = H(i, j), h10 = H(i + 1, j), h01 = H(i, j + 1), h11 = H(i + 1, j + 1);
+    var avg = (h00 + h10 + h01 + h11) / 4;
+    var slope = Math.max(Math.abs(h10 - h00), Math.abs(h01 - h00)) / step;
+    var c = terrainColor(avg, slope, x0, z0);
+    b.quad([x0, h00, z0], [x0 + step, h10, z0], [x0 + step, h11, z0 + step], [x0, h01, z0 + step], c);
+  }
+  return uploadMesh(b);
+}
+function buildOceanMesh() {
+  var b = new MeshBuilder(), N = 44, SIZE = 5200, step = SIZE / N;
+  for (var j = 0; j < N; j++) for (var i = 0; i < N; i++) {
+    var x0 = -SIZE / 2 + i * step, z0 = -SIZE / 2 + j * step;
+    var wave = Math.sin(i * 0.9 + j * 0.6) * 0.5 + 0.5;
+    var c = [0.08 + 0.06 * wave, 0.42 + 0.12 * wave, 0.58 + 0.12 * wave];
+    b.quad([x0, 0, z0], [x0 + step, 0, z0], [x0 + step, 0, z0 + step], [x0, 0, z0 + step], c);
+  }
+  return uploadMesh(b);
+}
+function buildSkyMesh() {
+  var b = new MeshBuilder(), seg = 36, rings = 30, R = 4200;
+  var stops = [[0, [0.16, 0.32, 0.70]], [0.30, [0.36, 0.50, 0.82]], [0.44, [0.88, 0.66, 0.52]],
+    [0.50, [0.99, 0.64, 0.38]], [0.56, [0.82, 0.52, 0.44]], [1, [0.42, 0.32, 0.40]]];
+  function skyColor(t) {
+    for (var s = 1; s < stops.length; s++) {
+      if (t <= stops[s][0]) {
+        var f = (t - stops[s - 1][0]) / (stops[s][0] - stops[s - 1][0]);
+        var a = stops[s - 1][1], bb = stops[s][1];
+        return [a[0] + (bb[0] - a[0]) * f, a[1] + (bb[1] - a[1]) * f, a[2] + (bb[2] - a[2]) * f];
+      }
+    }
+    return stops[stops.length - 1][1];
+  }
+  for (var j = 0; j < rings; j++) {
+    var p0 = j / rings * Math.PI, p1 = (j + 1) / rings * Math.PI;
+    var c = skyColor((j + 0.5) / rings); /* smooth zenith-to-horizon sunset gradient */
+    for (var i = 0; i < seg; i++) {
+      var a0 = i / seg * Math.PI * 2, a1 = (i + 1) / seg * Math.PI * 2;
+      function P(p, a) { return [R * Math.sin(p) * Math.cos(a), R * Math.cos(p) - 120, R * Math.sin(p) * Math.sin(a)]; }
+      b.quad(P(p1, a0), P(p1, a1), P(p0, a1), P(p0, a0), c);
+    }
+  }
+  return uploadMesh(b);
+}
+function buildLavaMesh() {
+  var b = new MeshBuilder();
+  L.VOLCANOES.forEach(function (v, i) {
+    b.disc(v.x, v.h * 0.84 + 4, v.z, v.r * 0.13, 26, [1.0, 0.36, 0.06]);
+    b.disc(v.x, v.h * 0.84 + 6, v.z, v.r * 0.07, 20, [1.0, 0.72, 0.16]);
+    for (var s = 0; s < 3; s++) { /* lava streams down the flank */
+      var a = i * 1.7 + s * 2.1, dx = Math.cos(a), dz = Math.sin(a);
+      var x1 = v.x + dx * v.r * 0.12, z1 = v.z + dz * v.r * 0.12;
+      var x2 = v.x + dx * v.r * 0.52, z2 = v.z + dz * v.r * 0.52;
+      var w = 9, px = -dz * w, pz = dx * w;
+      b.quad([x1 - px, L.terrainHeight(x1, z1) + 3, z1 - pz], [x1 + px, L.terrainHeight(x1, z1) + 3, z1 + pz],
+             [x2 + px, L.terrainHeight(x2, z2) + 3, z2 + pz], [x2 - px, L.terrainHeight(x2, z2) + 3, z2 - pz],
+             [0.96, 0.32, 0.05]);
+    }
+  });
+  return uploadMesh(b);
+}
+function buildCloudMesh() {
+  var b = new MeshBuilder(), rng = L.makeRng(777);
+  for (var i = 0; i < 42; i++) {
+    var x = (rng() - 0.5) * 3600, z = (rng() - 0.5) * 3600, y = 640 + rng() * 300;
+    var s = 60 + rng() * 110;
+    b.sphere(x, y, z, s, [1.0, 0.92, 0.88], 10, 0.32);
+    b.sphere(x + s * 0.7, y - 8, z + s * 0.25, s * 0.66, [1.0, 0.88, 0.82], 10, 0.32);
+    b.sphere(x - s * 0.65, y - 5, z - s * 0.2, s * 0.58, [1.0, 0.95, 0.90], 10, 0.32);
+  }
+  return uploadMesh(b);
+}
+function buildTreeMesh() {
+  var b = new MeshBuilder(), rng = L.makeRng(4242), placed = 0;
+  for (var i = 0; i < 900 && placed < 340; i++) {
+    var x = (rng() - 0.5) * 2300, z = (rng() - 0.5) * 2300, h = L.terrainHeight(x, z);
+    if (h < 6 || h > 120) continue;
+    var s = 7 + rng() * 8;
+    b.cylinder(x, h, z, 1.1, s * 0.7, 5, [0.32, 0.20, 0.12]);
+    b.cone(x, h + s * 0.5, z, s * 0.62, s * 1.5, 7, [0.10, 0.34, 0.16], [0.14, 0.42, 0.20]);
+    placed++;
+  }
+  return uploadMesh(b);
+}
+/* The Emberwing glider: swept ember-orange wings, cream fuselage, glowing tips. */
+function buildGliderMesh() {
+  var b = new MeshBuilder();
+  var cream = [0.96, 0.88, 0.74], ember = [0.98, 0.42, 0.10], dark = [0.16, 0.13, 0.16], gold = [1.0, 0.72, 0.20];
+  b.box(0, 0, 0.4, 1.15, 1.0, 6.4, cream);                       /* fuselage */
+  b.box(0, -0.05, -3.1, 0.78, 0.72, 1.5, ember);                 /* tapered nose block */
+  b.sphere(0, -0.05, -3.85, 0.4, gold, 10);                      /* glowing nose tip */
+  b.box(0, 0.52, 0.9, 1.24, 0.16, 3.4, ember);                   /* dorsal ember stripe */
+  b.box(0, 0.62, -0.4, 0.9, 0.55, 2.2, [0.12, 0.30, 0.48]);      /* canopy glass */
+  b.quad([-0.5, 0.28, -1.5], [-8.6, 1.0, 2.2], [-8.6, 1.1, 4.3], [-0.5, 0.32, 2.1], ember);    /* left wing top */
+  b.quad([-8.6, 0.72, 2.2], [-0.5, 0.0, -1.5], [-0.5, 0.04, 2.1], [-8.6, 0.82, 4.3], cream);   /* left wing underside */
+  b.quad([8.6, 1.0, 2.2], [0.5, 0.28, -1.5], [0.5, 0.32, 2.1], [8.6, 1.1, 4.3], ember);        /* right wing top */
+  b.quad([0.5, 0.0, -1.5], [8.6, 0.72, 2.2], [8.6, 0.82, 4.3], [0.5, 0.04, 2.1], cream);        /* right wing underside */
+  b.quad([-8.6, 0.85, 2.6], [-8.6, 1.9, 3.5], [-8.6, 0.95, 3.9], [-8.6, 0.85, 2.6], gold);     /* winglets */
+  b.quad([8.6, 0.85, 2.6], [8.6, 0.95, 3.9], [8.6, 1.9, 3.5], [8.6, 0.85, 2.6], gold);
+  b.quad([-0.4, 0.1, 3.1], [-3.4, 0.5, 4.6], [-3.4, 0.55, 5.3], [-0.4, 0.15, 4.2], ember);     /* tail planes */
+  b.quad([3.4, 0.5, 4.6], [0.4, 0.1, 3.1], [0.4, 0.15, 4.2], [3.4, 0.55, 5.3], ember);
+  b.quad([0, 0.3, 3.0], [0, 2.5, 4.7], [0, 2.5, 5.4], [0, 0.3, 4.4], dark);                    /* fin */
+  b.sphere(-8.6, 0.9, 3.2, 0.42, gold, 8); b.sphere(8.6, 0.9, 3.2, 0.42, gold, 8);              /* tip lights */
+  b.sphere(0, -0.1, 3.9, 0.5, [1.0, 0.55, 0.12], 8);                                            /* ember core */
+  return uploadMesh(b);
+}
+function buildRingMesh(color) { var b = new MeshBuilder(); b.torus(1, 0.075, color, 44, 10); return uploadMesh(b); }
+function buildRockMesh() {
+  var b = new MeshBuilder(), rng = L.makeRng(99);
+  b.sphere(0, 0, 0, 1, [0.30, 0.25, 0.24], 9, 0.82);
+  for (var i = 0; i < 5; i++) b.cone((rng() - 0.5) * 1.2, 0.3, (rng() - 0.5) * 1.2, 0.34, 0.8, 6, [0.38, 0.30, 0.27]);
+  b.disc(0, 0.86, 0, 0.34, 10, [1.0, 0.40, 0.08]);
+  return uploadMesh(b);
+}
+function buildEmberMesh() {
+  var b = new MeshBuilder();
+  b.cone(0, -1, 0, 0.62, 2, 6, [1.0, 0.62, 0.14], [1.0, 0.85, 0.35]);
+  b.cone(0, 1, 0, 0.62, -2, 6, [0.98, 0.45, 0.08], [1.0, 0.70, 0.20]);
+  return uploadMesh(b);
+}
+function buildAshMesh() {
+  var b = new MeshBuilder();
+  b.cylinder(0, 0, 0, 0.72, 1, 18, [0.34, 0.30, 0.31]);
+  b.sphere(0, 1.0, 0, 0.95, [0.40, 0.36, 0.37], 12, 0.42);
+  b.sphere(0.4, 1.1, 0.15, 0.66, [0.46, 0.41, 0.42], 12, 0.42);
+  return uploadMesh(b);
+}
+function buildThermalMesh() {
+  var b = new MeshBuilder();
+  for (var i = 0; i < 3; i++) b.torus(1 - i * 0.22, 0.016, [1.0, 0.66, 0.24], 36, 6);
+  return uploadMesh(b);
+}
+var MESH = {};
+if (gl) {
+  MESH.sky = buildSkyMesh(); MESH.ocean = buildOceanMesh(); MESH.terrain = buildTerrainMesh();
+  MESH.lava = buildLavaMesh(); MESH.clouds = buildCloudMesh(); MESH.trees = buildTreeMesh();
+  MESH.glider = buildGliderMesh();
+  MESH.ringNext = buildRingMesh([1.0, 0.78, 0.22]);
+  MESH.ringTodo = buildRingMesh([0.55, 0.85, 1.0]);
+  MESH.ringDone = buildRingMesh([0.35, 0.95, 0.55]);
+  MESH.rock = buildRockMesh(); MESH.ember = buildEmberMesh();
+  MESH.ash = buildAshMesh(); MESH.thermal = buildThermalMesh();
+}
+</script>
+
+<script>
+"use strict";
+/* ---------- WebAudio synth SFX (offline, starts on first interaction) ---------- */
+var Audio8 = { ctx: null, muted: false, windGain: null,
+  init: function () {
+    if (this.ctx) { if (this.ctx.state === "suspended") this.ctx.resume(); return; }
+    try {
+      this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+      var len = this.ctx.sampleRate * 2, buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      var d = buf.getChannelData(0);
+      for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+      var src = this.ctx.createBufferSource(); src.buffer = buf; src.loop = true;
+      var filt = this.ctx.createBiquadFilter(); filt.type = "lowpass"; filt.frequency.value = 420;
+      this.windGain = this.ctx.createGain(); this.windGain.gain.value = 0.0;
+      src.connect(filt); filt.connect(this.windGain); this.windGain.connect(this.ctx.destination);
+      src.start();
+    } catch (e) { this.ctx = null; }
+  },
+  tone: function (freq, dur, type, vol, slideTo) {
+    if (!this.ctx || this.muted) return;
+    var t = this.ctx.currentTime, o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+    g.gain.setValueAtTime(vol || 0.16, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(this.ctx.destination); o.start(t); o.stop(t + dur + 0.02);
+  },
+  ring: function (perfect) { this.tone(perfect ? 880 : 660, 0.35, "sine", 0.2, perfect ? 1320 : 990);
+    if (perfect) { var s = this; setTimeout(function () { s.tone(1560, 0.4, "triangle", 0.16); }, 90); } },
+  ember: function () { this.tone(1180, 0.18, "triangle", 0.12, 1560); },
+  hit: function () { this.tone(140, 0.3, "sawtooth", 0.2, 60); },
+  thermal: function () { this.tone(320, 0.6, "sine", 0.08, 640); },
+  fanfare: function () { var s = this; [523, 659, 784, 1046].forEach(function (f, i) {
+    setTimeout(function () { s.tone(f, 0.5, "triangle", 0.18); }, i * 140); }); },
+  setWind: function (speed) { if (this.windGain && !this.muted)
+    this.windGain.gain.value = Math.min(0.14, speed / 900); }
+};
+
+/* ---------- input: keyboard + mouse ---------- */
+var keys = {}, mouse = { x: 0.5, y: 0.5, down: false, seen: false };
+window.addEventListener("keydown", function (e) {
+  keys[e.code] = true; Audio8.init();
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].indexOf(e.code) >= 0) e.preventDefault();
+  handleKeyPress(e.code);
+});
+window.addEventListener("keyup", function (e) { keys[e.code] = false; });
+window.addEventListener("mousemove", function (e) {
+  mouse.x = e.clientX / Math.max(1, window.innerWidth);
+  mouse.y = e.clientY / Math.max(1, window.innerHeight); mouse.seen = true;
+});
+window.addEventListener("mousedown", function () { mouse.down = true; Audio8.init(); });
+window.addEventListener("mouseup", function () { mouse.down = false; });
+function readInput() {
+  var pitch = 0, roll = 0;
+  if (keys.KeyW || keys.ArrowUp) pitch += 1;
+  if (keys.KeyS || keys.ArrowDown) pitch -= 1;
+  if (keys.KeyA || keys.ArrowLeft) roll -= 1;
+  if (keys.KeyD || keys.ArrowRight) roll += 1;
+  if (mouse.seen && !pitch && !roll) {
+    roll = L.clamp((mouse.x - 0.5) * 2.6, -1, 1);
+    pitch = L.clamp((0.5 - mouse.y) * 2.2, -1, 1);
+    if (Math.abs(roll) < 0.08) roll = 0;
+    if (Math.abs(pitch) < 0.08) pitch = 0;
+  }
+  return { pitch: pitch, roll: roll,
+    boost: !!(keys.Space || mouse.down), brake: !!(keys.ShiftLeft || keys.ShiftRight) };
+}
+
+/* ---------- game state machine ---------- */
+var game = { screen: "title", state: null, message: "", messageT: 0, shake: 0,
+  segmentBanner: "", bannerT: 0, best: 0, shot: null, time: 0 };
+try { game.best = parseInt(localStorage.getItem("emberwing-best") || "0", 10) || 0; } catch (e) {}
+function startRun() {
+  game.state = L.createFlightState(0);
+  game.screen = "flying";
+  showBanner("SEGMENT 1 — " + L.SEGMENTS[0].name.toUpperCase());
+  game.message = "Fly through the golden ring!"; game.messageT = 4;
+}
+function showBanner(text) { game.segmentBanner = text; game.bannerT = 3.2; }
+function handleKeyPress(code) {
+  if (code === "KeyM") { Audio8.muted = !Audio8.muted; if (Audio8.windGain) Audio8.windGain.gain.value = 0; return; }
+  if (game.screen === "title" && (code === "Enter" || code === "Space")) { startRun(); return; }
+  if ((game.screen === "victory" || game.screen === "defeat") && (code === "Enter" || code === "KeyR")) { startRun(); return; }
+  if (code === "KeyP" && (game.screen === "flying" || game.screen === "paused")) {
+    game.screen = game.screen === "flying" ? "paused" : "flying"; return;
+  }
+  if (code === "KeyR" && game.screen !== "title") startRun();
+}
+function onFlightEvent(ev) {
+  if (ev === "ring") { game.message = "Ring cleared  +200"; Audio8.ring(false); burst(26, [1, 0.8, 0.3]); }
+  else if (ev === "perfect-ring") { game.message = "PERFECT CENTRE!  +350"; Audio8.ring(true); burst(46, [1, 0.9, 0.4]); }
+  else if (ev === "ring-missed") { game.message = "Missed the ring — loop back!"; }
+  else if (ev === "ember") { game.message = "Ember collected  +75"; Audio8.ember(); burst(14, [1, 0.6, 0.2]); }
+  else if (ev === "rock" || ev === "terrain" || ev === "ash" || ev === "overheat") {
+    game.message = ev === "overheat" ? "OVERHEATING — find clean air!" :
+      ev === "ash" ? "Ash column! Hull scoured" : "Impact! Hull damaged";
+    game.shake = 0.55; Audio8.hit(); burst(20, [0.9, 0.4, 0.2]);
+  }
+  if (ev) game.messageT = 2.6;
+}
+function updateFlight(dt) {
+  var st = game.state;
+  var before = st.lastEvent; st.lastEvent = "";
+  var wasThermal = st.inThermal;
+  L.stepFlight(st, readInput(), dt);
+  if (st.lastEvent && st.lastEvent !== before) onFlightEvent(st.lastEvent);
+  if (st.inThermal && !wasThermal) { game.message = "Thermal lift! Riding the volcano's breath"; game.messageT = 2.2; Audio8.thermal(); }
+  Audio8.setWind(st.speed);
+  if (L.segmentComplete(st) && st.phase === "flying") {
+    var clearedName = L.SEGMENTS[st.segment].name, bonus = L.segmentBonus(st);
+    var result = L.advanceSegment(st);
+    if (result === "victory") {
+      game.screen = "victory"; Audio8.fanfare(); burst(90, [1, 0.85, 0.35]);
+      if (st.score > game.best) { game.best = st.score;
+        try { localStorage.setItem("emberwing-best", String(game.best)); } catch (e) {} }
+    } else if (result === "next") {
+      showBanner("SEGMENT " + (st.segment + 1) + " — " + L.SEGMENTS[st.segment].name.toUpperCase());
+      game.message = clearedName + " cleared! Bonus +" + bonus + " · hull patched +25";
+      game.messageT = 4; Audio8.fanfare();
+    }
+  }
+  if (st.phase === "defeat") { game.screen = "defeat"; Audio8.hit(); }
+}
+
+/* ---------- particles (ember trail + bursts), drawn as glowing quads ---------- */
+var particles = [];
+function burst(count, color) {
+  if (!game.state) return;
+  var p = game.state.pos;
+  for (var i = 0; i < count; i++) {
+    var a = Math.random() * Math.PI * 2, e = (Math.random() - 0.5) * 2, sp = 12 + Math.random() * 30;
+    particles.push({ x: p.x, y: p.y, z: p.z, vx: Math.cos(a) * sp, vy: e * sp + 8, vz: Math.sin(a) * sp,
+      life: 0.9 + Math.random() * 0.7, max: 1.6, color: color, size: 0.55 + Math.random() * 0.8 });
+  }
+}
+function emitTrail(dt) {
+  if (!game.state || game.screen !== "flying") return;
+  var st = game.state, f = L.forwardVector(st.yaw, st.pitch);
+  for (var i = 0; i < 3; i++) particles.push({
+    x: st.pos.x - f.x * 6 + (Math.random() - 0.5) * 3, y: st.pos.y - 0.5, z: st.pos.z - f.z * 6 + (Math.random() - 0.5) * 3,
+    vx: -f.x * 6, vy: 2.5, vz: -f.z * 6, life: 0.8, max: 0.8,
+    color: st.inThermal ? [1, 0.85, 0.4] : [1, 0.55, 0.18], size: 0.5 + Math.random() * 0.6 });
+}
+function updateParticles(dt) {
+  for (var i = particles.length - 1; i >= 0; i--) {
+    var p = particles[i]; p.life -= dt;
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; p.vy += 3 * dt;
+  }
+  if (particles.length > 900) particles.splice(0, particles.length - 900);
+}
+function drawParticles(viewProj, cam) {
+  if (!particles.length) return;
+  var b = new MeshBuilder();
+  particles.forEach(function (p) {
+    var s = p.size * (p.life / p.max);
+    var fade = [p.color[0], p.color[1] * (0.4 + 0.6 * p.life / p.max), p.color[2]];
+    b.quad([p.x - s, p.y - s, p.z], [p.x + s, p.y - s, p.z], [p.x + s, p.y + s, p.z], [p.x - s, p.y + s, p.z], fade);
+    b.quad([p.x, p.y - s, p.z - s], [p.x, p.y - s, p.z + s], [p.x, p.y + s, p.z + s], [p.x, p.y + s, p.z - s], fade);
+  });
+  drawMesh(uploadMesh(b), matIdentity(), viewProj, cam, { emissive: 0.9, fog: 0.0002, alpha: 0.85 });
+}
+
+/* ---------- scene rendering ---------- */
+function cameraFor(st, t) {
+  if (game.screen === "title" || !st) {
+    var a = t * 0.045;
+    var eye = [Math.cos(a) * 1050, 470 + Math.sin(t * 0.11) * 60, Math.sin(a) * 1050];
+    return { eye: eye, center: [-180, 300, 60] };
+  }
+  var f = L.forwardVector(st.yaw, st.pitch);
+  var back = game.shot ? 47 : 44, up = 12;
+  var shakeX = game.shake > 0 ? (Math.random() - 0.5) * game.shake * 7 : 0;
+  var shakeY = game.shake > 0 ? (Math.random() - 0.5) * game.shake * 7 : 0;
+  var eye2 = [st.pos.x - f.x * back + shakeX, st.pos.y - f.y * back + up + shakeY, st.pos.z - f.z * back];
+  var groundY = Math.max(L.terrainHeight(eye2[0], eye2[2]), 0) + 8;
+  if (eye2[1] < groundY) eye2[1] = groundY;
+  return { eye: eye2, center: [st.pos.x + f.x * 120, st.pos.y + f.y * 120 - 4, st.pos.z + f.z * 120] };
+}
+function renderScene(t) {
+  if (!gl) return;
+  var w = glCanvas.width, h = glCanvas.height;
+  gl.viewport(0, 0, w, h);
+  gl.enable(gl.DEPTH_TEST); gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.clearColor(0.98, 0.62, 0.42, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.uniform3fv(loc.uSun, vNorm([-0.55, 0.72, -0.42]));
+  gl.uniform3fv(loc.uFogColor, [0.90, 0.66, 0.52]);
+  gl.uniform1f(loc.uTime, t);
+  var st = game.state, cam = cameraFor(st, t);
+  var proj = matPerspective(1.08, w / h, 0.5, 9000);
+  var up = [Math.sin(st ? -st.roll * 0.55 : 0), 1, 0];
+  var view = matLookAt(cam.eye, cam.center, up);
+  var vp = matMultiply(proj, view);
+  gl.depthMask(false);
+  drawMesh(MESH.sky, matTranslate(cam.eye[0], 0, cam.eye[2]), vp, cam.eye, { fog: 0, emissive: 0.38 });
+  gl.depthMask(true);
+  drawMesh(MESH.ocean, matIdentity(), vp, cam.eye, { emissive: 0.10 });
+  drawMesh(MESH.terrain, matIdentity(), vp, cam.eye, {});
+  drawMesh(MESH.lava, matIdentity(), vp, cam.eye, { emissive: 0.85 });
+  drawMesh(MESH.trees, matIdentity(), vp, cam.eye, {});
+  var course = st ? st.course : L.buildCourse(0);
+  var next = st ? L.nextRing(st) : course.rings[0];
+  course.thermals.forEach(function (th, i) {
+    var bob = Math.sin(t * 1.6 + i) * 14;
+    if (Math.hypot(th.x - cam.eye[0], th.z - cam.eye[2]) > 1100) return;
+    drawMesh(MESH.thermal, composeModel([th.x, 380 + bob, th.z], t * 0.25 + i, Math.PI / 2, 0, [th.r * 0.42, th.r * 0.42, th.r * 0.42]),
+      vp, cam.eye, { emissive: 0.55, alpha: 0.22 });
+  });
+  course.ash.forEach(function (a) {
+    drawMesh(MESH.ash, composeModel([a.x, L.terrainHeight(a.x, a.z), a.z], t * 0.05, 0, 0, [a.r, a.top, a.r]),
+      vp, cam.eye, { alpha: 0.30, fog: 0.0003 });
+  });
+  course.rocks.forEach(function (r) {
+    var bobY = r.y + Math.sin(t * 0.7 + r.spin) * 6;
+    drawMesh(MESH.rock, composeModel([r.x, bobY, r.z], r.spin + t * 0.12, 0.2, 0.1, [r.r, r.r, r.r]), vp, cam.eye, { emissive: 0.12 });
+  });
+  course.embers.forEach(function (e, i) {
+    if (e.taken) return;
+    drawMesh(MESH.ember, composeModel([e.x, e.y + Math.sin(t * 2.2 + i * 1.3) * 4, e.z], t * 1.8 + i, 0, 0, [5, 5, 5]),
+      vp, cam.eye, { emissive: 0.9 });
+  });
+  course.rings.forEach(function (r) {
+    var mesh = r.passed ? MESH.ringDone : (r === next ? MESH.ringNext : MESH.ringTodo);
+    var pulse = r === next ? 1 + Math.sin(t * 4) * 0.045 : 1;
+    drawMesh(mesh, composeModel([r.x, r.y, r.z], Math.PI - r.yaw, 0, 0, [r.r * pulse, r.r * pulse, r.r * pulse]),
+      vp, cam.eye, { emissive: r === next ? 0.75 : 0.35, alpha: r.passed ? 0.55 : 0.96 });
+  });
+  drawMesh(MESH.clouds, matTranslate(Math.sin(t * 0.008) * 60, 0, 0), vp, cam.eye, { alpha: 0.78, fog: 0.00018, emissive: 0.42 });
+  if (st && game.screen !== "title") {
+    var blink = st.invulnerable > 0 && Math.floor(t * 12) % 2 === 0;
+    if (!blink) drawMesh(MESH.glider,
+      composeModel([st.pos.x, st.pos.y, st.pos.z], -st.yaw, -st.pitch, -st.roll, [1.4, 1.4, 1.4]),
+      vp, cam.eye, { emissive: 0.14, fog: 0.0001 });
+  }
+  drawParticles(vp, cam.eye);
+  game._vp = vp; game._cam = cam.eye;
+}
+function projectToScreen(p) {
+  var m = game._vp; if (!m) return null;
+  var x = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+  var y = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+  var w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
+  if (w <= 0.1) return null;
+  return { x: (x / w * 0.5 + 0.5) * 1280, y: (0.5 - y / w * 0.5) * 720 };
+}
+</script>
+
+<script>
+"use strict";
+/* ---------- HUD + screens (2D overlay) ---------- */
+function rr(x, y, w, h, r) { hud.beginPath(); hud.moveTo(x + r, y);
+  hud.arcTo(x + w, y, x + w, y + h, r); hud.arcTo(x + w, y + h, x, y + h, r);
+  hud.arcTo(x, y + h, x, y, r); hud.arcTo(x, y, x + w, y, r); hud.closePath(); }
+function panel(x, y, w, h, alpha) { hud.fillStyle = "rgba(24,10,16," + (alpha || 0.55) + ")"; rr(x, y, w, h, 12); hud.fill();
+  hud.strokeStyle = "rgba(255,190,120,0.45)"; hud.lineWidth = 1.5; hud.stroke(); }
+function bar(x, y, w, frac, color, label, value) {
+  hud.fillStyle = "rgba(255,255,255,0.16)"; rr(x, y, w, 13, 6); hud.fill();
+  hud.fillStyle = color; if (frac > 0.01) { rr(x, y, Math.max(13, w * L.clamp(frac, 0, 1)), 13, 6); hud.fill(); }
+  hud.fillStyle = "#ffe9d2"; hud.font = "bold 12px system-ui,sans-serif"; hud.textAlign = "left";
+  hud.fillText(label, x, y - 5);
+  hud.textAlign = "right"; hud.fillText(value, x + w, y - 5); hud.textAlign = "left";
+}
+function drawCompass(st) {
+  var cx = 640, y = 34, w = 430;
+  panel(cx - w / 2, 14, w, 42, 0.45);
+  var heading = L.headingDegrees(st.yaw);
+  hud.save(); hud.beginPath(); hud.rect(cx - w / 2 + 6, 16, w - 12, 38); hud.clip();
+  hud.font = "bold 15px system-ui,sans-serif"; hud.textAlign = "center";
+  var names = { 0: "N", 45: "NE", 90: "E", 135: "SE", 180: "S", 225: "SW", 270: "W", 315: "NW" };
+  for (var d = -90; d <= 90; d += 15) {
+    var deg = Math.round((heading + d) / 15) * 15, off = (deg - heading) * 2.3;
+    var norm = ((deg % 360) + 360) % 360;
+    hud.fillStyle = names[norm] ? "#ffd98a" : "rgba(255,233,210,0.55)";
+    hud.fillText(names[norm] || String(norm), cx + off, y + 6);
+    hud.fillRect(cx + off - 1, y + 12, 2, 7);
+  }
+  hud.restore();
+  hud.fillStyle = "#ff9a3c"; hud.beginPath();
+  hud.moveTo(cx - 7, 56); hud.lineTo(cx + 7, 56); hud.lineTo(cx, 66); hud.closePath(); hud.fill();
+  var ring = L.nextRing(st);
+  if (ring) {
+    var bearing = L.headingDegrees(Math.atan2(ring.x - st.pos.x, -(ring.z - st.pos.z)));
+    var rel = ((bearing - heading + 540) % 360) - 180;
+    hud.fillStyle = "#ffd23c"; hud.beginPath();
+    var bx = cx + L.clamp(rel, -92, 92) * 2.3;
+    hud.moveTo(bx, 20); hud.lineTo(bx - 6, 32); hud.lineTo(bx + 6, 32); hud.closePath(); hud.fill();
+  }
+}
+function drawMinimap(st) {
+  var x = 1086, y = 500, s = 168;
+  panel(x - 8, y - 8, s + 16, s + 16, 0.5);
+  hud.fillStyle = "rgba(20,70,95,0.85)"; rr(x, y, s, s, 8); hud.fill();
+  function mp(wx, wz) { return [x + (wx + 1350) / 2700 * s, y + (wz + 1350) / 2700 * s]; }
+  L.VOLCANOES.forEach(function (v) { var p = mp(v.x, v.z);
+    hud.fillStyle = "#5a4034"; hud.beginPath(); hud.arc(p[0], p[1], v.r / 2700 * s, 0, 7); hud.fill();
+    hud.fillStyle = "#ff6a1a"; hud.beginPath(); hud.arc(p[0], p[1], 3.2, 0, 7); hud.fill(); });
+  st.course.rings.forEach(function (r) { var p = mp(r.x, r.z);
+    hud.strokeStyle = r.passed ? "#59e08a" : "#ffd23c"; hud.lineWidth = 2;
+    hud.beginPath(); hud.arc(p[0], p[1], 5, 0, 7); hud.stroke(); });
+  st.course.embers.forEach(function (e) { if (e.taken) return; var p = mp(e.x, e.z);
+    hud.fillStyle = "#ffb03c"; hud.fillRect(p[0] - 1.5, p[1] - 1.5, 3, 3); });
+  var pp = mp(st.pos.x, st.pos.z), f = L.forwardVector(st.yaw, 0);
+  hud.save(); hud.translate(pp[0], pp[1]); hud.rotate(Math.atan2(f.x, -f.z));
+  hud.fillStyle = "#ffffff"; hud.beginPath();
+  hud.moveTo(0, -8); hud.lineTo(5, 6); hud.lineTo(0, 3); hud.lineTo(-5, 6); hud.closePath(); hud.fill();
+  hud.restore();
+  hud.fillStyle = "#ffe9d2"; hud.font = "bold 11px system-ui,sans-serif";
+  hud.fillText("VOLCANO ISLES", x + 2, y - 14 + 8);
+}
+function drawFlightHud(st) {
+  drawCompass(st); drawMinimap(st);
+  panel(22, 20, 252, 128, 0.5);
+  hud.fillStyle = "#ffd98a"; hud.font = "bold 15px system-ui,sans-serif";
+  hud.fillText("SEGMENT " + (st.segment + 1) + "/3 · " + L.SEGMENTS[st.segment].name, 38, 46);
+  hud.fillStyle = "#ffffff"; hud.font = "bold 30px system-ui,sans-serif";
+  hud.fillText(String(st.score), 38, 82);
+  hud.font = "13px system-ui,sans-serif"; hud.fillStyle = "#ffcf9e";
+  hud.fillText("SCORE", 38, 100);
+  hud.fillText("Rings " + st.ringsPassed + "/" + st.course.rings.length +
+    "   Embers " + st.embersCollected, 130, 82);
+  var mm = Math.floor(Math.max(0, st.timeLeft) / 60), ss = Math.floor(Math.max(0, st.timeLeft) % 60);
+  hud.fillStyle = st.timeLeft < 25 ? "#ff7a5c" : "#ffcf9e"; hud.font = "bold 16px system-ui,sans-serif";
+  hud.fillText("TIME " + mm + ":" + (ss < 10 ? "0" : "") + ss, 130, 104);
+  hud.fillStyle = "#ffe9d2"; hud.font = "12px system-ui,sans-serif";
+  hud.fillText(game.best ? "Best " + game.best : "", 38, 124);
+  panel(22, 540, 300, 152, 0.5);
+  bar(42, 586, 260, st.hull / 100, st.hull > 35 ? "#59e08a" : "#ff6a4a", "HULL", Math.round(st.hull) + "%");
+  bar(42, 632, 260, st.heat / 100, st.heat > 72 ? "#ff4a2a" : "#ff9a3c", "HEAT", Math.round(st.heat) + "%");
+  bar(42, 676, 260, st.speed / 140, "#5cc8ff", "SPEED", Math.round(st.speed * 3.6) + " km/h");
+  panel(958, 20, 300, 108, 0.5);
+  hud.fillStyle = "#ffd98a"; hud.font = "bold 13px system-ui,sans-serif";
+  hud.fillText("ALTITUDE", 978, 48); hud.fillText("HEADING", 1110, 48);
+  hud.fillStyle = "#ffffff"; hud.font = "bold 30px system-ui,sans-serif";
+  hud.fillText(Math.round(st.pos.y) + "m", 978, 84);
+  hud.fillText(Math.round(L.headingDegrees(st.yaw)) + "°", 1110, 84);
+  hud.font = "13px system-ui,sans-serif"; hud.fillStyle = st.inThermal ? "#ffd23c" : "#ffcf9e";
+  hud.fillText(st.inThermal ? "▲ THERMAL LIFT" : (st.inAsh ? "ASH COLUMN — CLIMB OUT!" : "wind shear " +
+    L.SEGMENTS[st.segment].wind.toFixed(1) + " m/s"), 978, 112);
+  var ring = L.nextRing(st);
+  if (ring) {
+    var sp = projectToScreen([ring.x, ring.y, ring.z]);
+    var dist = Math.round(L.dist3(st.pos, ring));
+    if (sp && sp.x > -80 && sp.x < 1360 && sp.y > -60 && sp.y < 780) {
+      hud.strokeStyle = "rgba(255,210,60,0.9)"; hud.lineWidth = 2.5;
+      hud.beginPath(); hud.arc(sp.x, sp.y, 26, 0, 7); hud.stroke();
+      hud.fillStyle = "#ffd23c"; hud.font = "bold 15px system-ui,sans-serif"; hud.textAlign = "center";
+      hud.fillText(dist + "m", sp.x, sp.y - 36); hud.textAlign = "left";
+    } else {
+      var bearing = Math.atan2(ring.x - st.pos.x, -(ring.z - st.pos.z));
+      var rel = L.wrapAngle(bearing - st.yaw);
+      hud.save(); hud.translate(640, 360); hud.rotate(rel);
+      hud.fillStyle = "#ffd23c"; hud.beginPath();
+      hud.moveTo(0, -150); hud.lineTo(14, -118); hud.lineTo(-14, -118); hud.closePath(); hud.fill();
+      hud.restore();
+      hud.fillStyle = "#ffd23c"; hud.font = "bold 15px system-ui,sans-serif"; hud.textAlign = "center";
+      hud.fillText("NEXT RING " + dist + "m", 640, 252); hud.textAlign = "left";
+    }
+  }
+  hud.strokeStyle = "rgba(255,255,255,0.75)"; hud.lineWidth = 2;
+  hud.beginPath(); hud.arc(640, 360, 17, 0, 7); hud.stroke();
+  hud.beginPath(); hud.moveTo(640 - 30, 360); hud.lineTo(640 - 22, 360);
+  hud.moveTo(640 + 22, 360); hud.lineTo(640 + 30, 360); hud.stroke();
+  if (game.messageT > 0 && game.message) {
+    hud.font = "bold 24px system-ui,sans-serif"; hud.textAlign = "center";
+    hud.fillStyle = "rgba(20,8,12,0.55)";
+    var tw = hud.measureText(game.message).width;
+    rr(640 - tw / 2 - 18, 116, tw + 36, 40, 10); hud.fill();
+    hud.fillStyle = "#ffe9b0"; hud.fillText(game.message, 640, 144); hud.textAlign = "left";
+  }
+  if (game.bannerT > 0 && game.segmentBanner) {
+    hud.font = "bold 40px system-ui,sans-serif"; hud.textAlign = "center";
+    hud.fillStyle = "rgba(20,8,12,0.45)"; rr(300, 176, 680, 62, 14); hud.fill();
+    hud.fillStyle = "#ffd98a"; hud.fillText(game.segmentBanner, 640, 219); hud.textAlign = "left";
+  }
+  hud.fillStyle = "rgba(255,233,210,0.75)"; hud.font = "12.5px system-ui,sans-serif";
+  hud.fillText("WASD / mouse steer · SPACE/click boost · SHIFT brake · P pause · R restart · M mute", 352, 706);
+  if (st.heat > 78) { hud.fillStyle = "rgba(255,60,20," + (0.10 + 0.08 * Math.sin(game.time * 9)) + ")";
+    hud.fillRect(0, 0, 1280, 720); }
+}
+function drawTitleScreen() {
+  var grad = hud.createLinearGradient(0, 0, 0, 720);
+  grad.addColorStop(0, "rgba(30,10,26,0.30)"); grad.addColorStop(0.62, "rgba(30,10,26,0.08)");
+  grad.addColorStop(1, "rgba(20,6,14,0.72)");
+  hud.fillStyle = grad; hud.fillRect(0, 0, 1280, 720);
+  hud.textAlign = "center";
+  hud.fillStyle = "#ffb03c"; hud.font = "bold 21px system-ui,sans-serif";
+  hud.fillText("✦  R I D E   T H E   V O L C A N O ' S   B R E A T H  ✦", 640, 118);
+  hud.font = "bold 96px Georgia,serif"; hud.fillStyle = "#fff3df";
+  hud.shadowColor = "rgba(255,110,30,0.75)"; hud.shadowBlur = 34;
+  hud.fillText("EMBERWING", 640, 216); hud.shadowBlur = 0;
+  hud.font = "italic 30px Georgia,serif"; hud.fillStyle = "#ffd98a";
+  hud.fillText("— Volcano Flight —", 640, 262);
+  panel(330, 300, 620, 238, 0.58);
+  hud.fillStyle = "#ffe9d2"; hud.font = "17.5px system-ui,sans-serif";
+  var lines = [
+    "Pilot the Emberwing glider over a chain of living volcanoes.",
+    "Thread every glowing ring in order, gather drifting embers,",
+    "ride thermal updrafts, and dodge ash columns & floating rocks.",
+    "Watch your heat — clean fast air cools the wing.",
+    "",
+    "3 segments: Ashen Coast → Caldera Run → Heart of the Mountain",
+    "WASD / arrows / mouse — steer      SPACE / click — boost",
+    "SHIFT — brake      P — pause      R — restart      M — mute"
+  ];
+  lines.forEach(function (s, i) { hud.fillText(s, 640, 338 + i * 27); });
+  var pulse = 0.75 + 0.25 * Math.sin(game.time * 3.4);
+  hud.fillStyle = "rgba(255,122,26," + pulse + ")"; rr(490, 574, 300, 58, 16); hud.fill();
+  hud.fillStyle = "#ffffff"; hud.font = "bold 24px system-ui,sans-serif";
+  hud.fillText("▶  PRESS ENTER TO FLY", 640, 612);
+  if (game.best) { hud.fillStyle = "#ffcf9e"; hud.font = "15px system-ui,sans-serif";
+    hud.fillText("Best score " + game.best, 640, 668); }
+  hud.textAlign = "left";
+}
+function drawEndScreen(won) {
+  var st = game.state;
+  hud.fillStyle = won ? "rgba(24,14,6,0.52)" : "rgba(26,6,10,0.62)"; hud.fillRect(0, 0, 1280, 720);
+  hud.textAlign = "center";
+  hud.font = "bold 76px Georgia,serif"; hud.fillStyle = won ? "#ffd98a" : "#ff9a7a";
+  hud.shadowColor = won ? "rgba(255,160,40,0.8)" : "rgba(255,60,30,0.6)"; hud.shadowBlur = 28;
+  hud.fillText(won ? "🏆  SKY MASTERED!" : "THE WING FALLS…", 640, 208); hud.shadowBlur = 0;
+  hud.font = "21px system-ui,sans-serif"; hud.fillStyle = "#ffe9d2";
+  hud.fillText(won ? "All three segments cleared — the volcanoes bow to the Emberwing."
+    : (st.lastEvent === "timeout" ? "Time ran out over the caldera." : "Hull breached over the burning isles."), 640, 252);
+  panel(440, 292, 400, 216, 0.62);
+  hud.font = "19px system-ui,sans-serif"; hud.fillStyle = "#ffcf9e"; hud.textAlign = "left";
+  var rows = [["Final score", st.score], ["Best score", Math.max(game.best, st.score)],
+    ["Embers gathered", st.embersCollected], ["Hull remaining", Math.round(st.hull) + "%"],
+    ["Segment reached", (st.segment + 1) + " / 3"]];
+  rows.forEach(function (r, i) {
+    hud.fillStyle = "#ffcf9e"; hud.fillText(r[0], 486, 340 + i * 36);
+    hud.fillStyle = "#ffffff"; hud.font = "bold 20px system-ui,sans-serif"; hud.textAlign = "right";
+    hud.fillText(String(r[1]), 794, 340 + i * 36); hud.textAlign = "left"; hud.font = "19px system-ui,sans-serif";
+  });
+  hud.textAlign = "center";
+  hud.fillStyle = "rgba(255,122,26,0.92)"; rr(490, 548, 300, 56, 16); hud.fill();
+  hud.fillStyle = "#ffffff"; hud.font = "bold 23px system-ui,sans-serif";
+  hud.fillText("↻  ENTER — FLY AGAIN", 640, 584);
+  hud.textAlign = "left";
+}
+function drawPaused() {
+  hud.fillStyle = "rgba(16,6,12,0.55)"; hud.fillRect(0, 0, 1280, 720);
+  hud.textAlign = "center"; hud.fillStyle = "#ffd98a";
+  hud.font = "bold 56px Georgia,serif"; hud.fillText("PAUSED", 640, 340);
+  hud.font = "19px system-ui,sans-serif"; hud.fillStyle = "#ffe9d2";
+  hud.fillText("Press P to resume · R to restart", 640, 392); hud.textAlign = "left";
+}
+function drawHud() {
+  hud.clearRect(0, 0, 1280, 720);
+  if (game.screen === "title") drawTitleScreen();
+  else if (game.state) {
+    drawFlightHud(game.state);
+    if (game.screen === "victory") drawEndScreen(true);
+    else if (game.screen === "defeat") drawEndScreen(false);
+    else if (game.screen === "paused") drawPaused();
+  }
+  var vg = hud.createRadialGradient(640, 360, 430, 640, 360, 820);
+  vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(20,4,10,0.34)");
+  hud.fillStyle = vg; hud.fillRect(0, 0, 1280, 720);
+}
+
+/* ---------- deterministic screenshot poses (?shot=flight|title|ring|victory) ---------- */
+function applyShotPose(name) {
+  game.shot = name; game.time = 14.0;
+  if (name === "title") { game.screen = "title"; game.state = null; game.time = 9.0; return; }
+  startRun();
+  var st = game.state, ring = st.course.rings[1];
+  var f = L.forwardVector(ring.yaw, 0);
+  if (name === "flight") {
+    st.pos = { x: ring.x - f.x * 235, y: ring.y + 20, z: ring.z - f.z * 235 };
+    st.yaw = ring.yaw; st.pitch = 0.02; st.roll = -0.28; st.speed = 86;
+    st.score = 1250; st.ringsPassed = 1; st.course.rings[0].passed = true;
+    st.embersCollected = 4; st.hull = 88; st.heat = 34; st.timeLeft = 118;
+    game.message = "Ring cleared  +200"; game.messageT = 9; game.bannerT = 0;
+  } else if (name === "ring") {
+    st.segment = 1; var s2 = L.createFlightState(1, { hull: 76, score: 3400, embersCollected: 11 });
+    game.state = st = s2; ring = st.course.rings[2]; f = L.forwardVector(ring.yaw, 0);
+    st.pos = { x: ring.x - f.x * 120, y: ring.y + 6, z: ring.z - f.z * 120 };
+    st.yaw = ring.yaw; st.pitch = 0; st.roll = 0.16; st.speed = 104;
+    st.ringsPassed = 2; st.course.rings[0].passed = true; st.course.rings[1].passed = true;
+    st.heat = 52; st.timeLeft = 96; st.inThermal = true;
+    game.message = "PERFECT CENTRE!  +350"; game.messageT = 9; game.bannerT = 0;
+    burst(60, [1, 0.85, 0.35]);
+  } else if (name === "victory") {
+    game.state = st = L.createFlightState(2, { hull: 64, score: 9850, embersCollected: 31 });
+    st.heat = 28; st.timeLeft = 74;
+    st.ringsPassed = st.course.rings.length;
+    st.pos = { x: -180, y: 520, z: 420 }; st.yaw = 0.6; st.pitch = 0.05; st.roll = -0.2; st.speed = 72;
+    game.screen = "victory"; game.bannerT = 0; game.messageT = 0; game.best = 9850;
+    burst(70, [1, 0.85, 0.35]);
+  }
+  for (var i = 0; i < 12; i++) { emitTrail(0.016); updateParticles(0.06); }
+}
+
+/* ---------- main loop ---------- */
+function resize() {
+  var dpr = Math.min(2, window.devicePixelRatio || 1);
+  var w = window.innerWidth, h = window.innerHeight;
+  glCanvas.width = Math.round(w * dpr); glCanvas.height = Math.round(h * dpr);
+  hudCanvas.width = 1280; hudCanvas.height = 720;
+  hudCanvas.style.width = w + "px"; hudCanvas.style.height = h + "px";
+}
+window.addEventListener("resize", resize);
+var shotParam = null;
+try { shotParam = new URLSearchParams(window.location.search).get("shot"); } catch (e) {}
+if (shotParam) {
+  glCanvas.width = 1280; glCanvas.height = 720;
+  applyShotPose(shotParam);
+} else {
+  resize();
+}
+var lastNow = performance.now();
+function frame(now) {
+  var dt = Math.min(0.05, (now - lastNow) / 1000); lastNow = now;
+  if (!game.shot) {
+    game.time += dt;
+    if (game.screen === "flying" && game.state) { updateFlight(dt); emitTrail(dt); }
+    if (game.messageT > 0) game.messageT -= dt;
+    if (game.bannerT > 0) game.bannerT -= dt;
+    if (game.shake > 0) game.shake -= dt;
+    updateParticles(dt);
+  }
+  renderScene(game.time);
+  drawHud();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
